@@ -694,8 +694,12 @@ bool Project::readMapLayouts() {
     QJsonArray layouts = layoutsObj.take("layouts").toArray();
     for (int i = 0; i < layouts.size(); i++) {
         QJsonObject layoutObj = layouts[i].toObject();
-        if (layoutObj.isEmpty())
+        if (layoutObj.isEmpty()) {
+            // Empty objects reserve a slot in the generated layout table.
+            if (layouts[i].isObject())
+                this->orderedLayoutIdsMaster.append(QString());
             continue;
+        }
 
         QScopedPointer<Layout> layout(new Layout());
         layout->id = ParseUtil::jsonToQString(layoutObj.take("id"));
