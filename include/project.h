@@ -290,7 +290,8 @@ private:
     QStringList orderedLayoutIds;
     QStringList orderedLayoutIdsMaster;
     QHash<QString, Layout*> mapLayouts;
-    QHash<QString, Layout*> mapLayoutsMaster;
+    QHash<QString, QJsonObject> mapLayoutEntries;
+    QHash<QString, QJsonObject> savedMapLayoutEntries;
     QStringList mapSectionIdNamesSaveOrder;
     QStringList mapSectionIdNames;
 

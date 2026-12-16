@@ -24,6 +24,7 @@
 #include <QPixmapCache>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardItem>
 #include <QTextStream>
 #include <QtMath>
@@ -623,14 +624,46 @@ Layout *Project::createNewLayout(const Layout::Settings &settings, const Layout 
 void Project::clearMapLayouts() {
     qDeleteAll(this->mapLayouts);
     this->mapLayouts.clear();
-    qDeleteAll(this->mapLayoutsMaster);
-    this->mapLayoutsMaster.clear();
+    this->mapLayoutEntries.clear();
+    this->savedMapLayoutEntries.clear();
     this->alphabeticalLayoutIds.clear();
     this->orderedLayoutIds.clear();
     this->orderedLayoutIdsMaster.clear();
     this->loadedLayoutIds.clear();
     this->customLayoutsData = QJsonObject();
     this->failedLayoutsData.clear();
+}
+
+static int readBorderDimension(const QJsonValue &value, int defaultSize) {
+    const int size = ParseUtil::jsonToInt(value);
+    return size > 0 ? size : defaultSize;
+}
+
+static QJsonObject buildLayoutEntry(const Layout *layout, const QJsonObject &savedEntry) {
+    QJsonObject entry = layout->customData;
+    entry["id"] = layout->id;
+    entry["name"] = layout->name;
+    entry["width"] = layout->width;
+    entry["height"] = layout->height;
+    if (projectConfig.useCustomBorderSize) {
+        const auto savedWidth = savedEntry.value("border_width");
+        const auto savedHeight = savedEntry.value("border_height");
+        // Preserve omitted and zero values when the editor's effective border size hasn't changed.
+        if (!savedEntry.isEmpty()
+            && layout->border_width == readBorderDimension(savedWidth, DEFAULT_BORDER_WIDTH)
+            && layout->border_height == readBorderDimension(savedHeight, DEFAULT_BORDER_HEIGHT)) {
+            entry.insert("border_width", savedWidth);
+            entry.insert("border_height", savedHeight);
+        } else {
+            entry["border_width"] = layout->border_width;
+            entry["border_height"] = layout->border_height;
+        }
+    }
+    entry["primary_tileset"] = layout->tileset_primary_label;
+    entry["secondary_tileset"] = layout->tileset_secondary_label;
+    entry["border_filepath"] = layout->border_path;
+    entry["blockdata_filepath"] = layout->blockdata_path;
+    return entry;
 }
 
 bool Project::readMapLayouts() {
@@ -689,8 +722,8 @@ bool Project::readMapLayouts() {
         layout->width = ParseUtil::jsonToInt(layoutObj.take("width"));
         layout->height = ParseUtil::jsonToInt(layoutObj.take("height"));
         if (projectConfig.useCustomBorderSize) {
-            layout->border_width = ParseUtil::jsonToInt(layoutObj.take("border_width"));
-            layout->border_height = ParseUtil::jsonToInt(layoutObj.take("border_height"));
+            layout->border_width = readBorderDimension(layoutObj.take("border_width"), DEFAULT_BORDER_WIDTH);
+            layout->border_height = readBorderDimension(layoutObj.take("border_height"), DEFAULT_BORDER_HEIGHT);
         } else {
             layout->border_width = DEFAULT_BORDER_WIDTH;
             layout->border_height = DEFAULT_BORDER_HEIGHT;
@@ -729,7 +762,7 @@ bool Project::readMapLayouts() {
         layout->customData = layoutObj;
 
         this->mapLayouts.insert(layout->id, layout->copy());
-        this->mapLayoutsMaster.insert(layout->id, layout->copy());
+        this->mapLayoutEntries.insert(layout->id, buildLayoutEntry(layout.data(), layouts[i].toObject()));
         this->orderedLayoutIds.append(layout->id);
         this->orderedLayoutIdsMaster.append(layout->id);
     }
@@ -743,65 +776,55 @@ bool Project::readMapLayouts() {
     Util::numericalModeSort(this->alphabeticalLayoutIds);
 
     this->customLayoutsData = layoutsObj;
+    this->savedMapLayoutEntries = this->mapLayoutEntries;
 
     return true;
 }
 
 bool Project::saveMapLayouts() {
-    QString layoutsFilepath = root + "/" + projectConfig.getFilePath(ProjectFilePath::json_layouts);
-    QFile layoutsFile(layoutsFilepath);
-    if (!layoutsFile.open(QIODevice::WriteOnly)) {
-        logError(QString("Could not open '%1' for writing: %2").arg(layoutsFilepath).arg(layoutsFile.errorString()));
-        return false;
-    }
+    if (this->mapLayoutEntries == this->savedMapLayoutEntries)
+        return true;
 
     OrderedJson::object layoutsObj;
     layoutsObj["layouts_table_label"] = this->layoutsLabel;
 
     OrderedJson::array layoutsArr;
-    for (const QString &layoutId : this->orderedLayoutIdsMaster) {
-        Layout *layout = this->mapLayoutsMaster.value(layoutId);
-        OrderedJson::object layoutObj;
-        layoutObj["id"] = layout->id;
-        layoutObj["name"] = layout->name;
-        layoutObj["width"] = layout->width;
-        layoutObj["height"] = layout->height;
-        if (projectConfig.useCustomBorderSize) {
-            layoutObj["border_width"] = layout->border_width;
-            layoutObj["border_height"] = layout->border_height;
-        }
-        layoutObj["primary_tileset"] = layout->tileset_primary_label;
-        layoutObj["secondary_tileset"] = layout->tileset_secondary_label;
-        layoutObj["border_filepath"] = layout->border_path;
-        layoutObj["blockdata_filepath"] = layout->blockdata_path;
-        OrderedJson::append(&layoutObj, layout->customData);
-        layoutsArr.push_back(layoutObj);
-    }
-    // Append any layouts that were hidden because we failed to load them at launch.
-    // We do a little extra work to keep the field order the same as successfully-loaded layouts.
-    for (QJsonObject failedData : this->failedLayoutsData) {
-        OrderedJson::object layoutObj;
-        static const QStringList expectedFields = {
-            "id", "name", "width", "height", "border_width", "border_height",
-            "primary_tileset", "secondary_tileset", "border_filepath", "blockdata_filepath"
-        };
+    static const QStringList expectedFields = {
+        "id", "name", "width", "height", "border_width", "border_height",
+        "primary_tileset", "secondary_tileset", "border_filepath", "blockdata_filepath"
+    };
+    const auto appendEntry = [&](QJsonObject entry) {
+        OrderedJson::object orderedEntry;
         for (const auto &field : expectedFields) {
-            if (failedData.contains(field)) {
-                layoutObj[field] = OrderedJson::fromQJsonValue(failedData.take(field));
+            if (entry.contains(field)) {
+                orderedEntry[field] = OrderedJson::fromQJsonValue(entry.take(field));
             }
         }
-        OrderedJson::append(&layoutObj, failedData);
-        layoutsArr.push_back(layoutObj);
-    }
+        OrderedJson::append(&orderedEntry, entry);
+        layoutsArr.push_back(orderedEntry);
+    };
+    for (const auto &layoutId : this->orderedLayoutIdsMaster)
+        appendEntry(this->mapLayoutEntries.value(layoutId));
+    // Append any layouts that were hidden because we failed to load them at launch.
+    for (const auto &entry : this->failedLayoutsData)
+        appendEntry(entry);
     layoutsObj["layouts"] = layoutsArr;
     OrderedJson::append(&layoutsObj, this->customLayoutsData);
 
+    const QString layoutsFilepath = root + "/" + projectConfig.getFilePath(ProjectFilePath::json_layouts);
+    QSaveFile layoutsFile(layoutsFilepath);
+    if (!layoutsFile.open(QIODevice::WriteOnly)) {
+        logError(QString("Could not open '%1' for writing: %2").arg(layoutsFilepath).arg(layoutsFile.errorString()));
+        return false;
+    }
+    int indent = 0;
+    const QByteArray data = (OrderedJson(layoutsObj).dump(&indent) + '\n').toUtf8();
     ignoreWatchedFileTemporarily(layoutsFilepath);
-
-    OrderedJson layoutJson(layoutsObj);
-    OrderedJsonDoc jsonDoc(&layoutJson);
-    jsonDoc.dump(&layoutsFile);
-    layoutsFile.close();
+    if (layoutsFile.write(data) != data.size() || !layoutsFile.commit()) {
+        logError(QString("Failed to write '%1': %2").arg(layoutsFilepath).arg(layoutsFile.errorString()));
+        return false;
+    }
+    this->savedMapLayoutEntries = this->mapLayoutEntries;
     return true;
 }
 
@@ -1479,15 +1502,14 @@ bool Project::saveLayout(Layout *layout) {
     if (!layout->save(this->root))
         return false;
 
-    // Update global data structures with current map data.
-    if (!this->orderedLayoutIdsMaster.contains(layout->id)) {
+    // Include the layout entry only after its blockdata has been saved.
+    if (!this->mapLayoutEntries.contains(layout->id)) {
         this->orderedLayoutIdsMaster.append(layout->id);
     }
 
-    if (this->mapLayoutsMaster.contains(layout->id)) {
-        this->mapLayoutsMaster[layout->id]->copyFrom(layout);
-    } else {
-        this->mapLayoutsMaster.insert(layout->id, layout->copy());
+    const auto entry = buildLayoutEntry(layout, this->savedMapLayoutEntries.value(layout->id));
+    if (entry != this->mapLayoutEntries.value(layout->id)) {
+        this->mapLayoutEntries.insert(layout->id, entry);
     }
     return true;
 }
@@ -3563,7 +3585,8 @@ void Project::applyParsedLimits() {
 }
 
 bool Project::hasUnsavedChanges() {
-    if (this->hasUnsavedMapsecChanges || this->hasUnsavedMapGroupChanges)
+    if (this->hasUnsavedMapsecChanges || this->hasUnsavedMapGroupChanges
+        || this->mapLayoutEntries != this->savedMapLayoutEntries)
         return true;
 
     // Check layouts for unsaved changes
